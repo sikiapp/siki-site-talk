@@ -8,7 +8,7 @@
 //   https://classic.talk-platform.com/<board>[/<key>…]  → the same board or thread on talk.jp
 
 // Only types come from the SDK, so the bundle holds this file's code alone.
-import type { BoardInfo, BoardRef, Post, SiteContext, SitePlugin, SiteRef, ThreadPage, ThreadRef, ThreadRow } from 'siki-site-plugin-sdk'
+import type { BoardInfo, BoardRef, Post, SiteContext, SitePlugin, SiteRef, ThreadPage, ThreadRef, ThreadRow } from '@romtenma/siki-site-plugin-sdk'
 
 const HOST = 'talk.jp'
 const CLASSIC_HOST = 'classic.talk-platform.com'
