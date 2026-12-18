@@ -16,7 +16,7 @@
       "classic.talk-platform.com"
     ],
     "homepage": "https://talk.jp/",
-    "repository": "https://github.com/romtenma/siki-site-talk"
+    "repository": "https://github.com/sikiapp/siki-site-talk"
   },
   "scripts": {
     "build": "esbuild src/index.ts --bundle --platform=node --format=cjs --target=node20 --outfile=dist/index.js",
