@@ -1,6 +1,6 @@
 {
   "name": "siki-site-talk",
-  "version": "1.0.0",
+  "version": "1.1.0",
   "description": "Siki site plugin for Talk (talk.jp)",
   "private": true,
   "main": "dist/index.js",
@@ -9,11 +9,15 @@
     "type": "site",
     "id": "talk",
     "apiVersion": 1,
+    "apiLevel": 2,
     "title": "Talk",
     "description": "Talk（talk.jp）の掲示板を閲覧する",
     "domains": [
       "talk.jp",
       "classic.talk-platform.com"
+    ],
+    "bbsmenu": [
+      "https://classic.talk-platform.com/bbsmenu.json"
     ],
     "homepage": "https://talk.jp/",
     "repository": "https://github.com/sikiapp/siki-site-talk"
@@ -26,7 +30,7 @@
     "pack": "npm run build && siki-site pack"
   },
   "devDependencies": {
-    "@romtenma/siki-site-plugin-sdk": "^1.1.0",
+    "@romtenma/siki-site-plugin-sdk": "^1.2.0",
     "@types/node": "^20.19.43",
     "esbuild": "^0.28.2",
     "tsx": "^4.23.15",
