@@ -3,8 +3,16 @@ import { readFileSync } from 'node:fs'
 import { join } from 'node:path'
 import test from 'node:test'
 
-import { createTestContext, readManifest, runResolveUrl, runThread, runThreadList } from '@romtenma/siki-site-plugin-sdk/testing'
-import plugin from '../src/index'
+import {
+  createTestContext,
+  readManifest,
+  runCreateThread,
+  runReply,
+  runResolveUrl,
+  runThread,
+  runThreadList,
+} from '@romtenma/siki-site-plugin-sdk/testing'
+import plugin, { extractXsrfToken } from '../src/index'
 
 // The fixtures are small hand-written pages in the shape talk.jp serves: the data sits in
 // the Next.js <script id="__NEXT_DATA__"> JSON.
@@ -12,8 +20,12 @@ const fixture = (name: string) => readFileSync(join(__dirname, 'fixtures', name)
 const { manifest } = readManifest(join(__dirname, '..'))
 const domains = manifest?.domains ?? []
 
-const BOARD = 'https://talk.jp/boards/newsplus'
-const THREAD = 'https://talk.jp/boards/newsplus/1796954349'
+const ORIGIN = 'https://talk.jp'
+const BOARD = `${ORIGIN}/boards/newsplus`
+const THREAD = `${ORIGIN}/boards/newsplus/1796954349`
+const TOKEN_API = `${ORIGIN}/api/token`
+const REPLY_API = `${ORIGIN}/api/boards/newsplus/threads/1796954349`
+const CREATE_API = `${ORIGIN}/api/boards/newsplus/threads`
 const board = { type: 'board', host: 'talk.jp', board: 'newsplus' } as const
 const thread = { type: 'thread', host: 'talk.jp', board: 'newsplus', threadkey: '1796954349' } as const
 
@@ -93,13 +105,178 @@ test('a thread keeps the numbers, escapes the text and marks deleted posts', asy
   assert.deepEqual(c.requests.map(r => r.url), [THREAD])
 })
 
-test('an archived thread is reported as archived', async () => {
+test('an archived or closed thread is reported as archived', async () => {
   const c = createTestContext({ routes: { [THREAD]: fixture('archived.html') } })
   assert.equal((await runThread(plugin, thread, c)).page.archived, true)
+
+  const closedHtml = fixture('thread.html').replace('"closed":false', '"closed":true')
+  const c2 = createTestContext({ routes: { [THREAD]: closedHtml } })
+  assert.equal((await runThread(plugin, thread, c2)).page.archived, true)
 })
 
 test('a missing thread is reported as not found, and a page without data fails', async () => {
   await assert.rejects(runThread(plugin, thread, createTestContext({ routes: {} })), (e: any) => e.code === 'not_found')
   const broken = createTestContext({ routes: { [THREAD]: '<html>maintenance</html>' } })
   await assert.rejects(runThread(plugin, thread, broken), /no threadData in the page/)
+})
+
+test('extractXsrfToken decodes XSRF-TOKEN from Set-Cookie headers', () => {
+  assert.equal(
+    extractXsrfToken({ 'Set-Cookie': 'foo=1; Path=/, XSRF-TOKEN=abc%3Ddef%2B1; Path=/; Secure' }),
+    'abc=def+1',
+  )
+  assert.equal(extractXsrfToken({ 'set-cookie': 'other=1; Path=/' }), undefined)
+})
+
+test('reply asks for terms confirmation once, then posts with XSRF-TOKEN', async () => {
+  const c = createTestContext({
+    domains,
+    routes: {
+      [`GET ${TOKEN_API}`]: { status: 204, headers: { 'set-cookie': 'XSRF-TOKEN=tok%3D1; Path=/; Secure' } },
+      [`POST ${REPLY_API}`]: { status: 200, text: JSON.stringify({ data: { number: 5 } }) },
+    },
+  })
+
+  const first = await runReply(plugin, thread, c, { name: '', mail: 'sage', message: 'テスト投稿', confirmed: false }, domains)
+  assert.deepEqual(first.warnings, [])
+  assert.equal(first.result.status, 'confirm')
+  assert.equal(c.sends.length, 0)
+
+  const second = await runReply(plugin, thread, c, { name: 'コテ', mail: 'sage', message: 'テスト投稿', confirmed: true }, domains)
+  assert.deepEqual(second.warnings, [])
+  assert.deepEqual(second.result, { status: 'posted', num: 5 })
+  assert.equal(c.sends.length, 2)
+  assert.equal(c.sends[0].url, TOKEN_API)
+  assert.equal(c.sends[1].url, REPLY_API)
+  assert.equal(c.sends[1].init.headers?.['X-XSRF-TOKEN'], 'tok=1')
+  assert.deepEqual(JSON.parse(c.sends[1].init.body as string), {
+    name: 'コテ',
+    body: 'テスト投稿',
+    sage: true,
+    anonymous: true,
+    accepted_terms: true,
+  })
+
+  // After acceptance is stored, subsequent replies do not prompt again.
+  const third = await runReply(plugin, thread, c, { name: '', mail: '', message: '2回目', confirmed: false }, domains)
+  assert.deepEqual(third.warnings, [])
+  assert.equal(third.result.status, 'posted')
+})
+
+test('reply falls back to browser on 401 and retries once on 403', async () => {
+  const c401 = createTestContext({
+    domains,
+    store: { accepted_terms: true },
+    routes: {
+      [`GET ${TOKEN_API}`]: { status: 204, headers: { 'set-cookie': 'XSRF-TOKEN=tok1; Path=/' } },
+      [`POST ${REPLY_API}`]: { status: 401, text: JSON.stringify({ error: { message: 'Unauthorized' } }) },
+    },
+  })
+  const r401 = await runReply(plugin, thread, c401, { message: '本文', confirmed: true }, domains)
+  assert.deepEqual(r401.warnings, [])
+  assert.deepEqual(r401.result, { status: 'browser', url: THREAD })
+
+  let tokenCalls = 0
+  let postCalls = 0
+  const c403 = createTestContext({
+    domains,
+    store: { accepted_terms: true },
+    routes: {
+      [`GET ${TOKEN_API}`]: () => ({
+        status: 204,
+        headers: { 'set-cookie': `XSRF-TOKEN=tok${++tokenCalls}; Path=/` },
+      }),
+      [`POST ${REPLY_API}`]: () => {
+        postCalls += 1
+        return postCalls === 1
+          ? { status: 403, text: JSON.stringify({ error: { message: 'CSRF mismatch' } }) }
+          : { status: 200, text: '{}' }
+      },
+    },
+  })
+  const r403 = await runReply(plugin, thread, c403, { message: '再試行', confirmed: true }, domains)
+  assert.deepEqual(r403.warnings, [])
+  assert.deepEqual(r403.result, { status: 'posted' })
+  assert.equal(tokenCalls, 2)
+  assert.equal(postCalls, 2)
+})
+
+test('reply reports API errors and validates empty messages', async () => {
+  const c = createTestContext({
+    domains,
+    store: { accepted_terms: true },
+    routes: {
+      [`GET ${TOKEN_API}`]: { status: 204, headers: { 'set-cookie': 'XSRF-TOKEN=tok1; Path=/' } },
+      [`POST ${REPLY_API}`]: { status: 422, text: JSON.stringify({ error: { message: '規制されています' } }) },
+    },
+  })
+  const empty = await runReply(plugin, thread, c, { message: '   ', confirmed: true }, domains)
+  assert.deepEqual(empty.result, { status: 'error', message: 'コメントがありません' })
+
+  const err = await runReply(plugin, thread, c, { message: '本文', confirmed: true }, domains)
+  assert.deepEqual(err.result, { status: 'error', message: '規制されています' })
+})
+
+test('createThread posts JSON and returns the created thread reference', async () => {
+  const c = createTestContext({
+    domains,
+    routes: {
+      [`GET ${TOKEN_API}`]: { status: 204, headers: { 'set-cookie': 'XSRF-TOKEN=tok%2B2; Path=/' } },
+      [`POST ${CREATE_API}`]: {
+        status: 201,
+        text: JSON.stringify({ data: { board: { code: 'newsplus' }, timestamp: 1799000000 } }),
+      },
+    },
+  })
+  const res = await runCreateThread(plugin, board, c, { subject: '新スレ', name: '!slip', message: '1レス目' }, domains)
+  assert.deepEqual(res.warnings, [])
+  assert.deepEqual(res.result, {
+    status: 'posted',
+    thread: { type: 'thread', host: 'talk.jp', board: 'newsplus', threadkey: '1799000000' },
+  })
+  assert.deepEqual(JSON.parse(c.sends[1].init.body as string), {
+    title: '新スレ',
+    name: '!slip',
+    body: '1レス目',
+    anonymous: true,
+  })
+})
+
+test('createThread falls back to browser on 401 and reports API errors', async () => {
+  const c401 = createTestContext({
+    domains,
+    routes: {
+      [`GET ${TOKEN_API}`]: { status: 204, headers: { 'set-cookie': 'XSRF-TOKEN=tok; Path=/' } },
+      [`POST ${CREATE_API}`]: { status: 401, text: '{}' },
+    },
+  })
+  const r401 = await runCreateThread(plugin, board, c401, { subject: 'タイトル', message: '本文' }, domains)
+  assert.deepEqual(r401.warnings, [])
+  assert.deepEqual(r401.result, { status: 'browser', url: BOARD, done: `${BOARD}/` })
+
+  const cErr = createTestContext({
+    domains,
+    routes: {
+      [`GET ${TOKEN_API}`]: { status: 204, headers: { 'set-cookie': 'XSRF-TOKEN=tok; Path=/' } },
+      [`POST ${CREATE_API}`]: { status: 403, text: JSON.stringify({ error: { message: 'レポーター権限が必要です' } }) },
+    },
+  })
+  const rErr = await runCreateThread(plugin, board, cErr, { subject: 'タイトル', message: '本文' }, domains)
+  assert.deepEqual(rErr.result, { status: 'error', message: 'レポーター権限が必要です' })
+})
+
+test('reply reads XSRF-TOKEN and accepted_terms via ctx.getCookie', async () => {
+  const c = createTestContext({
+    domains,
+    cookies: { 'XSRF-TOKEN': 'jar%3Dtoken', accepted_terms: 'encrypted-accepted' },
+    routes: {
+      [`POST ${REPLY_API}`]: { status: 200, text: JSON.stringify({ data: { number: 8 } }) },
+    },
+  })
+  const res = await runReply(plugin, thread, c, { message: 'Cookie経由テスト', confirmed: false }, domains)
+  assert.deepEqual(res.warnings, [])
+  assert.deepEqual(res.result, { status: 'posted', num: 8 })
+  assert.equal(c.sends.length, 1)
+  assert.equal(c.sends[0].url, REPLY_API)
+  assert.equal(c.sends[0].init.headers?.['X-XSRF-TOKEN'], 'jar=token')
 })
